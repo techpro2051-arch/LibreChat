@@ -15,9 +15,12 @@ export {
   premiumTokenValues,
   defaultRate,
   permissionBitSupersets,
+  MAX_AUDIT_EXPORT_ROWS,
+  MAX_AUDIT_LOG_LIMIT,
 } from './methods';
 export type * from './types';
 export type * from './methods';
+export { AUDIT_ACTIONS } from './types/admin';
 export { default as logger } from './config/winston';
 export { default as meiliLogger } from './config/meiliLogger';
 export {

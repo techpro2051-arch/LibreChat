@@ -5,7 +5,12 @@ import {
   SystemCapabilities,
   expandImplications,
 } from '@librechat/data-schemas';
-import type { ISystemGrant, SystemCapability } from '@librechat/data-schemas';
+import type {
+  AuditAction,
+  ISystemGrant,
+  RecordAuditEntryInput,
+  SystemCapability,
+} from '@librechat/data-schemas';
 import type { Response } from 'express';
 import type { Types } from 'mongoose';
 import type { ResolvedPrincipal } from '~/types/principal';
@@ -50,7 +55,7 @@ export interface AdminGrantsDeps {
     principalId: string | Types.ObjectId;
     capability: SystemCapability;
     tenantId?: string;
-  }) => Promise<void>;
+  }) => Promise<{ deletedCount: number }>;
   getUserPrincipals: (params: {
     userId: string;
     role?: string | null;
@@ -72,6 +77,8 @@ export interface AdminGrantsDeps {
     tenantId?: string;
   }) => ResolvedPrincipal[] | undefined;
   checkRoleExists?: (roleId: string) => Promise<boolean>;
+  /** Optional audit emission. Failure is logged but does not roll back the grant. */
+  recordAuditEntry?: (input: RecordAuditEntryInput) => Promise<void>;
 }
 
 /** Currently ROLE-only; Record/Set structure preserved for future principal-type expansion. */
@@ -91,7 +98,39 @@ export function createAdminGrantsHandlers(deps: AdminGrantsDeps) {
     getHeldCapabilities,
     getCachedPrincipals,
     checkRoleExists,
+    recordAuditEntry,
   } = deps;
+
+  async function emitAudit(args: {
+    action: AuditAction;
+    caller: { userId: string; actorName: string; role: string; tenantId?: string };
+    principalType: PrincipalType;
+    principalId: string;
+    capability: SystemCapability;
+  }): Promise<void> {
+    if (!recordAuditEntry) return;
+    try {
+      /** The grants surface is ROLE-only today (see `MANAGE_CAPABILITY_BY_TYPE`),
+       * and SystemGrant stores the human-readable role name in `principalId` for
+       * ROLE principals, so the audit row's `targetName` is just `principalId`.
+       * When USER and GROUP grants are enabled, a `resolveTargetName` dep should
+       * be added here to look up the display name; until then it would be dead
+       * code. */
+      await recordAuditEntry({
+        action: args.action,
+        actorId: args.caller.userId,
+        actorName: args.caller.actorName,
+        targetPrincipalType: args.principalType,
+        targetPrincipalId: args.principalId,
+        targetName: args.principalId,
+        capability: args.capability,
+        tenantId: args.caller.tenantId,
+      });
+    } catch (err) {
+      /** Audit failure must not roll back the grant: log and move on. */
+      logger.error('[adminGrants] audit write failed', err);
+    }
+  }
 
   const MANAGE_CAPABILITY_BY_TYPE: Record<GrantPrincipalType, SystemCapability> = {
     [PrincipalType.ROLE]: SystemCapabilities.MANAGE_ROLES,
@@ -107,7 +146,7 @@ export function createAdminGrantsHandlers(deps: AdminGrantsDeps) {
 
   function resolveUser(
     req: ServerRequest,
-  ): { userId: string; role: string; tenantId?: string } | null {
+  ): { userId: string; role: string; actorName: string; tenantId?: string } | null {
     const user = req.user;
     if (!user) {
       return null;
@@ -116,7 +155,10 @@ export function createAdminGrantsHandlers(deps: AdminGrantsDeps) {
     if (!userId || !user.role) {
       return null;
     }
-    return { userId, role: user.role, tenantId: user.tenantId };
+    /** JWT-loaded `req.user` already carries name/username/email, so the actor
+     * display name is available without a database round-trip. */
+    const actorName = user.name || user.username || user.email || userId;
+    return { userId, role: user.role, actorName, tenantId: user.tenantId };
   }
 
   async function resolvePrincipals(user: {
@@ -346,6 +388,13 @@ export function createAdminGrantsHandlers(deps: AdminGrantsDeps) {
       if (!grant) {
         return res.status(500).json({ error: 'Grant operation returned no result' });
       }
+      await emitAudit({
+        action: 'grant_assigned',
+        caller,
+        principalType,
+        principalId,
+        capability,
+      });
       return res.status(201).json({ grant });
     } catch (error) {
       logger.error('[adminGrants] assignGrant error:', error);
@@ -386,12 +435,24 @@ export function createAdminGrantsHandlers(deps: AdminGrantsDeps) {
         return res.status(403).json({ error: 'Insufficient permissions' });
       }
 
-      await revokeCapability({
+      const revokeResult = await revokeCapability({
         principalType: principalType as PrincipalType,
         principalId,
         capability: capability as SystemCapability,
         tenantId,
       });
+      // Only emit the audit entry when a grant document was actually deleted —
+      // a no-op revoke (the grant never existed) must not appear in the audit
+      // trail or the forensic record becomes misleading.
+      if (revokeResult.deletedCount > 0) {
+        await emitAudit({
+          action: 'grant_removed',
+          caller,
+          principalType: principalType as PrincipalType,
+          principalId,
+          capability: capability as SystemCapability,
+        });
+      }
       return res.status(200).json({ success: true });
     } catch (error) {
       logger.error('[adminGrants] revokeGrant error:', error);
