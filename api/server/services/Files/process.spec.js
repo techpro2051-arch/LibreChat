@@ -1,22 +1,183 @@
 jest.mock('uuid', () => ({ v4: jest.fn(() => 'mock-uuid') }));
 
 jest.mock('@librechat/data-schemas', () => ({
-  logger: { warn: jest.fn(), debug: jest.fn(), error: jest.fn() },
+  logger: { warn: jest.fn(), debug: jest.fn(), error: jest.fn(), info: jest.fn() },
+  runAsSystem: jest.fn((fn) => fn()),
+  createTempChatExpirationDate: jest.fn(() => new Date('2030-01-01T00:00:00.000Z')),
 }));
 
-jest.mock('@librechat/agents', () => ({}));
-
-jest.mock('@librechat/api', () => ({
-  sanitizeFilename: jest.fn((n) => n),
-  parseText: jest.fn().mockResolvedValue({ text: '', bytes: 0 }),
-  processAudioFile: jest.fn(),
-  getStorageMetadata: jest.fn(() => ({})),
+jest.mock('@librechat/agents', () => ({
+  Providers: {
+    XAI: 'xai',
+    DEEPSEEK: 'deepseek',
+    MOONSHOT: 'moonshot',
+    OPENROUTER: 'openrouter',
+    VERTEXAI: 'vertexai',
+  },
 }));
 
-jest.mock('librechat-data-provider', () => ({
-  ...jest.requireActual('librechat-data-provider'),
-  mergeFileConfig: jest.fn(),
-}));
+jest.mock('librechat-data-provider', () => {
+  const actual = jest.requireActual('librechat-data-provider');
+  return {
+    ...actual,
+    Providers: actual.Providers,
+    mergeFileConfig: jest.fn(),
+  };
+});
+
+jest.mock('@librechat/api', () => {
+  const { FileSources, EModelEndpoint, checkOpenAIStorage, defaultAssistantsVersion } =
+    jest.requireActual('librechat-data-provider');
+  const defaultSweepInterval = 60 * 60 * 1000;
+
+  const getSweepInterval = () => {
+    const interval = process.env.FILE_RETENTION_SWEEP_INTERVAL_MS;
+    if (interval == null || interval.trim() === '') {
+      return defaultSweepInterval;
+    }
+    const value = Number(interval);
+    return !Number.isFinite(value) || value < 0 || (value > 0 && value < 1)
+      ? defaultSweepInterval
+      : value;
+  };
+
+  const getExpiredFileEndpoint = (source) =>
+    source === FileSources.azure ? EModelEndpoint.azureAssistants : EModelEndpoint.assistants;
+
+  const hasEndpointConfig = (appConfig, source) =>
+    source === FileSources.azure
+      ? Boolean(appConfig?.endpoints?.[EModelEndpoint.azureOpenAI]?.assistants)
+      : Boolean(appConfig?.endpoints?.[EModelEndpoint.assistants]);
+
+  const getAssistantVersion = ({ appConfig, source, endpoint }) => {
+    const endpointVersion = appConfig?.endpoints?.[endpoint]?.version;
+    if (endpointVersion != null) {
+      return String(endpointVersion).replace(/^v/, '');
+    }
+    if (source === FileSources.azure) {
+      const azureAssistantsConfig = appConfig?.endpoints?.[EModelEndpoint.azureOpenAI]?.assistants;
+      if (typeof azureAssistantsConfig === 'object' && azureAssistantsConfig?.version != null) {
+        return String(azureAssistantsConfig.version).replace(/^v/, '');
+      }
+    }
+    return String(
+      defaultAssistantsVersion[endpoint] ?? defaultAssistantsVersion.assistants ?? 2,
+    ).replace(/^v/, '');
+  };
+
+  const createSweepReq = ({ appConfig, file, userId }) => {
+    const source = file.source ?? FileSources.local;
+    const endpoint = getExpiredFileEndpoint(source);
+    const version = getAssistantVersion({ appConfig, source, endpoint });
+    const baseUrl = `/api/assistants/v${version}`;
+    return {
+      baseUrl,
+      originalUrl: `${baseUrl}/files`,
+      path: '/files',
+      method: 'DELETE',
+      headers: {},
+      query: {},
+      params: {},
+      config: appConfig,
+      body: { endpoint, version },
+      user: { id: userId, tenantId: file.tenantId },
+    };
+  };
+
+  const sweepExpiredFiles = async (
+    { appConfig, limit = 100, loadAppConfig } = {},
+    { getExpiredFiles, processDeleteRequest, logger },
+  ) => {
+    const files = (await getExpiredFiles(limit)) ?? [];
+    let resolvedAppConfig = appConfig;
+    let deleted = 0;
+    let failed = 0;
+
+    for (const file of files) {
+      const userId = file.user?.toString?.() ?? file.user;
+      if (!userId) {
+        logger.warn(`[sweepExpiredFiles] Skipping expired file without user: ${file.file_id}`);
+        failed++;
+        continue;
+      }
+
+      try {
+        const source = file.source ?? FileSources.local;
+        if (
+          checkOpenAIStorage(source) &&
+          !hasEndpointConfig(resolvedAppConfig, source) &&
+          typeof loadAppConfig === 'function'
+        ) {
+          resolvedAppConfig = (await loadAppConfig()) ?? resolvedAppConfig;
+        }
+        const req = createSweepReq({ appConfig: resolvedAppConfig, file, userId });
+        const { deletedFileIds, failedFileIds } = await processDeleteRequest({
+          req,
+          files: [file],
+        });
+        if (failedFileIds.includes(file.file_id)) {
+          failed++;
+        } else if (deletedFileIds.includes(file.file_id)) {
+          deleted++;
+        } else {
+          failed++;
+          logger.error(
+            `[sweepExpiredFiles] Delete request finished without resolving expired file ${file.file_id}`,
+          );
+        }
+      } catch (error) {
+        failed++;
+        logger.error(`[sweepExpiredFiles] Error deleting expired file ${file.file_id}:`, error);
+      }
+    }
+
+    if (deleted > 0 || failed > 0) {
+      logger.info(
+        `[sweepExpiredFiles] Processed ${files.length} expired files: ${deleted} deleted, ${failed} failed`,
+      );
+    }
+
+    return { scanned: files.length, deleted, failed };
+  };
+
+  const startExpiredFileSweep = (options = {}, { sweepExpiredFiles, runAsSystem, logger }) => {
+    const intervalMs = getSweepInterval();
+    if (intervalMs === 0) {
+      logger.info('[sweepExpiredFiles] Disabled by FILE_RETENTION_SWEEP_INTERVAL_MS=0');
+      return null;
+    }
+
+    let isSweeping = false;
+    const runSweep = async () => {
+      if (isSweeping) {
+        return;
+      }
+      isSweeping = true;
+      try {
+        await runAsSystem(() => sweepExpiredFiles(options));
+      } catch (error) {
+        logger.error('[sweepExpiredFiles] Background sweep failed:', error);
+      } finally {
+        isSweeping = false;
+      }
+    };
+
+    runSweep();
+    const interval = setInterval(runSweep, intervalMs);
+    interval.unref?.();
+    return interval;
+  };
+
+  return {
+    sanitizeFilename: jest.fn((n) => n),
+    parseText: jest.fn().mockResolvedValue({ text: '', bytes: 0 }),
+    processAudioFile: jest.fn(),
+    getStorageMetadata: jest.fn(() => ({})),
+    getRetentionExpiry: jest.fn(() => ({})),
+    sweepExpiredFiles,
+    startExpiredFileSweep,
+  };
+});
 
 jest.mock('~/server/services/Files/images', () => ({
   convertImage: jest.fn(),
@@ -41,8 +202,12 @@ jest.mock('~/models', () => ({
   createFile: jest.fn().mockResolvedValue({ file_id: 'created-file-id' }),
   updateFileUsage: jest.fn(),
   deleteFiles: jest.fn(),
+  findFileById: jest.fn(),
+  getConvo: jest.fn(),
+  getExpiredFiles: jest.fn(),
   addAgentResourceFile: jest.fn().mockResolvedValue({}),
   removeAgentResourceFiles: jest.fn(),
+  removeAgentResourceFilesFromAllAgents: jest.fn(),
 }));
 
 jest.mock('~/server/utils/getFileStrategy', () => ({
@@ -69,17 +234,27 @@ jest.mock('~/server/services/Files/Audio/STTService', () => ({
   STTService: { getInstance: jest.fn() },
 }));
 
+const { getRetentionExpiry } = require('@librechat/api');
 const {
   EToolResources,
   FileSources,
   FileContext,
+  EModelEndpoint,
+  RetentionMode,
   AgentCapabilities,
 } = require('librechat-data-provider');
 const { mergeFileConfig } = require('librechat-data-provider');
+const { getOpenAIClient } = require('~/server/controllers/assistants/helpers');
 const { checkCapability } = require('~/server/services/Config');
+const { LB_QueueAsyncCall } = require('~/server/utils/queue');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
 const db = require('~/models');
-const { processAgentFileUpload, processFileURL } = require('./process');
+const {
+  processAgentFileUpload,
+  processFileURL,
+  sweepExpiredFiles,
+  startExpiredFileSweep,
+} = require('./process');
 
 const PDF_MIME = 'application/pdf';
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
@@ -89,6 +264,12 @@ const ODS_MIME = 'application/vnd.oasis.opendocument.spreadsheet';
 const ODT_MIME = 'application/vnd.oasis.opendocument.text';
 const ODP_MIME = 'application/vnd.oasis.opendocument.presentation';
 const ODG_MIME = 'application/vnd.oasis.opendocument.graphics';
+
+const flushPromises = async () => {
+  for (let i = 0; i < 10; i++) {
+    await Promise.resolve();
+  }
+};
 
 const makeReq = ({ mimetype = PDF_MIME, ocrConfig = null } = {}) => ({
   user: { id: 'user-123', tenantId: 'tenant-a' },
@@ -534,6 +715,110 @@ describe('processFileURL', () => {
     );
   });
 
+  it('applies retention metadata for generated images when retention mode is all', async () => {
+    getRetentionExpiry.mockResolvedValueOnce({
+      expiredAt: new Date('2030-01-01T00:00:00.000Z'),
+    });
+    const saveURL = jest.fn().mockResolvedValue({
+      filepath: 'https://cdn.example.com/t/tenant-a/images/user-123/image.png',
+      bytes: 512,
+      type: 'image/png',
+    });
+    const getFileURL = jest.fn();
+    getStrategyFunctions.mockReturnValue({ saveURL, getFileURL });
+
+    await processFileURL({
+      fileStrategy: FileSources.cloudfront,
+      userId: 'user-123',
+      URL: 'https://example.com/image.png',
+      fileName: 'image.png',
+      basePath: 'images',
+      context: FileContext.image_generation,
+      tenantId: 'tenant-a',
+      req: {
+        user: { id: 'user-123', tenantId: 'tenant-a' },
+        body: {},
+        config: { interfaceConfig: { retentionMode: 'all' } },
+      },
+    });
+
+    expect(db.createFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        expiredAt: new Date('2030-01-01T00:00:00.000Z'),
+      }),
+      true,
+    );
+  });
+
+  it('applies retention metadata for retained non-temporary conversations', async () => {
+    const saveURL = jest.fn().mockResolvedValue({
+      filepath: 'https://cdn.example.com/t/tenant-a/images/user-123/image.png',
+      bytes: 512,
+      type: 'image/png',
+    });
+    const getFileURL = jest.fn();
+    getStrategyFunctions.mockReturnValue({ saveURL, getFileURL });
+    getRetentionExpiry.mockResolvedValueOnce({
+      expiredAt: new Date('2030-01-01T00:00:00.000Z'),
+    });
+
+    await processFileURL({
+      fileStrategy: FileSources.cloudfront,
+      userId: 'user-123',
+      URL: 'https://example.com/image.png',
+      fileName: 'image.png',
+      basePath: 'images',
+      context: FileContext.image_generation,
+      tenantId: 'tenant-a',
+      req: {
+        user: { id: 'user-123', tenantId: 'tenant-a' },
+        body: { conversationId: 'convo-123' },
+        config: { interfaceConfig: { retentionMode: RetentionMode.TEMPORARY } },
+      },
+    });
+
+    expect(db.createFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        expiredAt: new Date('2030-01-01T00:00:00.000Z'),
+      }),
+      true,
+    );
+  });
+
+  it('keeps expired retained conversation files on the parent expiration', async () => {
+    const parentExpiredAt = new Date('2020-01-01T00:00:00.000Z');
+    const saveURL = jest.fn().mockResolvedValue({
+      filepath: 'https://cdn.example.com/t/tenant-a/images/user-123/image.png',
+      bytes: 512,
+      type: 'image/png',
+    });
+    const getFileURL = jest.fn();
+    getStrategyFunctions.mockReturnValue({ saveURL, getFileURL });
+    getRetentionExpiry.mockResolvedValueOnce({ expiredAt: parentExpiredAt });
+
+    await processFileURL({
+      fileStrategy: FileSources.cloudfront,
+      userId: 'user-123',
+      URL: 'https://example.com/image.png',
+      fileName: 'image.png',
+      basePath: 'images',
+      context: FileContext.image_generation,
+      tenantId: 'tenant-a',
+      req: {
+        user: { id: 'user-123', tenantId: 'tenant-a' },
+        body: { conversationId: 'convo-123' },
+        config: { interfaceConfig: { retentionMode: RetentionMode.TEMPORARY } },
+      },
+    });
+
+    expect(db.createFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        expiredAt: parentExpiredAt,
+      }),
+      true,
+    );
+  });
+
   it('falls back to getFileURL with user and tenant context when metadata lacks filepath', async () => {
     const saveURL = jest.fn().mockResolvedValue({
       bytes: 256,
@@ -600,5 +885,236 @@ describe('processFileURL', () => {
       }),
       true,
     );
+  });
+});
+
+describe('sweepExpiredFiles', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('deletes expired file storage before removing file records', async () => {
+    const deleteFile = jest.fn().mockResolvedValue(undefined);
+    getStrategyFunctions.mockReturnValue({ deleteFile });
+    db.getExpiredFiles.mockResolvedValue([
+      {
+        file_id: 'expired-file',
+        filepath: '/images/user-123/expired.png',
+        source: FileSources.local,
+        user: 'user-123',
+        tenantId: 'tenant-a',
+      },
+    ]);
+    db.deleteFiles.mockResolvedValue({ deletedCount: 1 });
+
+    const result = await sweepExpiredFiles({
+      appConfig: { paths: { publicPath: '/tmp/public', uploads: '/tmp/uploads' } },
+      limit: 1,
+    });
+
+    expect(deleteFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        user: { id: 'user-123', tenantId: 'tenant-a' },
+      }),
+      expect.objectContaining({ file_id: 'expired-file' }),
+    );
+    expect(db.deleteFiles).toHaveBeenCalledWith(['expired-file']);
+    expect(result).toEqual({ scanned: 1, deleted: 1, failed: 0 });
+  });
+
+  it('counts storage delete failures as failed even when metadata is already gone', async () => {
+    const deleteFile = jest.fn().mockRejectedValue(new Error('storage unavailable'));
+    getStrategyFunctions.mockReturnValue({ deleteFile });
+    db.getExpiredFiles.mockResolvedValue([
+      {
+        file_id: 'expired-file',
+        filepath: '/images/user-123/expired.png',
+        source: FileSources.local,
+        user: 'user-123',
+        tenantId: 'tenant-a',
+      },
+    ]);
+    db.deleteFiles.mockResolvedValue({ deletedCount: 0 });
+
+    const result = await sweepExpiredFiles({
+      appConfig: { paths: { publicPath: '/tmp/public', uploads: '/tmp/uploads' } },
+      limit: 1,
+    });
+
+    expect(deleteFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        user: { id: 'user-123', tenantId: 'tenant-a' },
+      }),
+      expect.objectContaining({ file_id: 'expired-file' }),
+    );
+    expect(db.deleteFiles).not.toHaveBeenCalledWith(['expired-file']);
+    expect(result).toEqual({ scanned: 1, deleted: 0, failed: 1 });
+  });
+
+  test.each([
+    [
+      FileSources.openai,
+      EModelEndpoint.assistants,
+      { [EModelEndpoint.assistants]: { version: 'v3' } },
+      '3',
+    ],
+    [
+      FileSources.azure,
+      EModelEndpoint.azureAssistants,
+      {
+        [EModelEndpoint.azureOpenAI]: { assistants: true },
+        [EModelEndpoint.azureAssistants]: { version: 4 },
+      },
+      '4',
+    ],
+  ])(
+    'passes assistant request context when deleting %s expired files',
+    async (source, endpoint, endpoints, version) => {
+      const openaiClient = { files: {} };
+      const deleteFile = jest.fn().mockResolvedValue(undefined);
+      const loadAppConfig = jest.fn().mockResolvedValue({ endpoints });
+
+      getOpenAIClient.mockResolvedValue({ openai: openaiClient });
+      getStrategyFunctions.mockReturnValue({ deleteFile });
+      LB_QueueAsyncCall.mockImplementation(async (fn, args, callback) => {
+        try {
+          callback(null, await fn(...args));
+        } catch (error) {
+          callback(error);
+        }
+      });
+      db.getExpiredFiles.mockResolvedValue([
+        {
+          file_id: `expired-${source}-file`,
+          source,
+          user: 'user-123',
+          tenantId: 'tenant-a',
+        },
+      ]);
+      db.deleteFiles.mockResolvedValue({ deletedCount: 1 });
+
+      const result = await sweepExpiredFiles({
+        appConfig: { paths: { publicPath: '/tmp/public', uploads: '/tmp/uploads' } },
+        loadAppConfig,
+        limit: 1,
+      });
+
+      expect(loadAppConfig).toHaveBeenCalledTimes(1);
+      expect(getOpenAIClient).toHaveBeenCalledWith(
+        expect.objectContaining({
+          overrideEndpoint: endpoint,
+          req: expect.objectContaining({
+            baseUrl: `/api/assistants/v${version}`,
+            originalUrl: `/api/assistants/v${version}/files`,
+            body: expect.objectContaining({ endpoint, version }),
+            config: expect.objectContaining({ endpoints }),
+            user: { id: 'user-123', tenantId: 'tenant-a' },
+          }),
+        }),
+      );
+      expect(deleteFile).toHaveBeenCalledWith(
+        expect.objectContaining({
+          baseUrl: `/api/assistants/v${version}`,
+          config: expect.objectContaining({ endpoints }),
+        }),
+        expect.objectContaining({ file_id: `expired-${source}-file` }),
+        openaiClient,
+      );
+      expect(result).toEqual({ scanned: 1, deleted: 1, failed: 0 });
+    },
+  );
+});
+
+describe('startExpiredFileSweep', () => {
+  const originalInterval = process.env.FILE_RETENTION_SWEEP_INTERVAL_MS;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    if (originalInterval === undefined) {
+      delete process.env.FILE_RETENTION_SWEEP_INTERVAL_MS;
+      return;
+    }
+
+    process.env.FILE_RETENTION_SWEEP_INTERVAL_MS = originalInterval;
+  });
+
+  it('uses the default interval when the sweep interval env var is empty', async () => {
+    jest.useFakeTimers();
+    process.env.FILE_RETENTION_SWEEP_INTERVAL_MS = '';
+    db.getExpiredFiles.mockResolvedValue([]);
+
+    const interval = startExpiredFileSweep({
+      appConfig: { paths: { publicPath: '/tmp/public', uploads: '/tmp/uploads' } },
+    });
+
+    await flushPromises();
+    expect(interval).not.toBeNull();
+    expect(db.getExpiredFiles).toHaveBeenCalledTimes(1);
+
+    jest.advanceTimersByTime(60 * 60 * 1000);
+    await flushPromises();
+    expect(db.getExpiredFiles).toHaveBeenCalledTimes(2);
+
+    clearInterval(interval);
+  });
+
+  it('uses the default interval when the sweep interval env var is sub-millisecond', async () => {
+    jest.useFakeTimers();
+    process.env.FILE_RETENTION_SWEEP_INTERVAL_MS = '0.5';
+    db.getExpiredFiles.mockResolvedValue([]);
+
+    const interval = startExpiredFileSweep({
+      appConfig: { paths: { publicPath: '/tmp/public', uploads: '/tmp/uploads' } },
+    });
+
+    await flushPromises();
+    expect(interval).not.toBeNull();
+    expect(db.getExpiredFiles).toHaveBeenCalledTimes(1);
+
+    jest.advanceTimersByTime(1);
+    await flushPromises();
+    expect(db.getExpiredFiles).toHaveBeenCalledTimes(1);
+
+    jest.advanceTimersByTime(60 * 60 * 1000);
+    await flushPromises();
+    expect(db.getExpiredFiles).toHaveBeenCalledTimes(2);
+
+    clearInterval(interval);
+  });
+
+  it('does not start another sweep while one is in progress', async () => {
+    jest.useFakeTimers();
+    process.env.FILE_RETENTION_SWEEP_INTERVAL_MS = '10';
+    let resolveSweep;
+    db.getExpiredFiles.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSweep = () => resolve([]);
+        }),
+    );
+
+    const interval = startExpiredFileSweep({
+      appConfig: { paths: { publicPath: '/tmp/public', uploads: '/tmp/uploads' } },
+    });
+
+    await flushPromises();
+    expect(db.getExpiredFiles).toHaveBeenCalledTimes(1);
+
+    jest.advanceTimersByTime(30);
+    await flushPromises();
+    expect(db.getExpiredFiles).toHaveBeenCalledTimes(1);
+
+    resolveSweep();
+    await flushPromises();
+
+    jest.advanceTimersByTime(10);
+    await flushPromises();
+    expect(db.getExpiredFiles).toHaveBeenCalledTimes(2);
+
+    clearInterval(interval);
   });
 });
