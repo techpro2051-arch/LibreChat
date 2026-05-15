@@ -1,6 +1,11 @@
 import { primeResources } from './resources';
 import { logger } from '@librechat/data-schemas';
-import { EModelEndpoint, EToolResources, AgentCapabilities } from 'librechat-data-provider';
+import {
+  FileSources,
+  EModelEndpoint,
+  EToolResources,
+  AgentCapabilities,
+} from 'librechat-data-provider';
 import type { TAgentsEndpoint, TFile } from 'librechat-data-provider';
 import type { IUser, AppConfig } from '@librechat/data-schemas';
 import type { Request as ServerRequest } from 'express';
@@ -108,7 +113,7 @@ describe('primeResources', () => {
       });
 
       expect(mockGetFiles).not.toHaveBeenCalled();
-      expect(result.attachments).toBeUndefined();
+      expect(result.attachments).toEqual([]);
       expect(result.tool_resources).toEqual(tool_resources);
     });
   });
@@ -1334,7 +1339,7 @@ describe('primeResources', () => {
         role: 'USER',
         agentId: 'agent_shared',
       });
-      expect(result.attachments).toBeUndefined();
+      expect(result.attachments).toEqual([]);
     });
 
     it('should skip filtering when filterFiles is not provided', async () => {
@@ -1502,8 +1507,8 @@ describe('primeResources', () => {
 
       expect(mockGetFiles).not.toHaveBeenCalled();
       // When appConfig agents endpoint is missing, context is disabled
-      // and no attachments are provided, the function returns undefined
-      expect(result.attachments).toBeUndefined();
+      // and no attachments are provided, the function returns an empty array
+      expect(result.attachments).toEqual([]);
     });
 
     it('should handle undefined tool_resources', async () => {
@@ -1517,7 +1522,7 @@ describe('primeResources', () => {
       });
 
       expect(result.tool_resources).toEqual({});
-      expect(result.attachments).toBeUndefined();
+      expect(result.attachments).toEqual([]);
     });
 
     it('should handle empty requestFileSet', async () => {
@@ -1551,6 +1556,116 @@ describe('primeResources', () => {
 
       expect(result.attachments).toEqual(mockFiles);
       expect(result.tool_resources?.[EToolResources.image_edit]).toBeUndefined();
+    });
+  });
+
+  describe('llmDeliveryPath handling', () => {
+    it('should keep files with llmDeliveryPath "none" in attachments', async () => {
+      const providerFile: TFile = {
+        user: 'user1',
+        file_id: 'provider-file',
+        filename: 'image.png',
+        filepath: '/path/image.png',
+        type: 'image/png',
+        bytes: 1000,
+        object: 'file' as const,
+        usage: 0,
+        embedded: false,
+        source: FileSources.local,
+        llmDeliveryPath: 'provider',
+        width: 100,
+        height: 100,
+      };
+      const noneFile: TFile = {
+        user: 'user1',
+        file_id: 'none-file',
+        filename: 'audio.mp3',
+        filepath: '/path/audio.mp3',
+        type: 'audio/mpeg',
+        bytes: 5000,
+        object: 'file' as const,
+        usage: 0,
+        embedded: false,
+        source: FileSources.local,
+        llmDeliveryPath: 'none',
+      };
+
+      const result = await primeResources({
+        req: mockReq,
+        appConfig: mockAppConfig,
+        getFiles: mockGetFiles,
+        filterFiles: mockFilterFiles,
+        tool_resources: {},
+        attachments: Promise.resolve([providerFile, noneFile]),
+        requestFileSet,
+        agentId: 'agent1',
+      });
+
+      const attachmentIds = result.attachments.map((f) => f?.file_id);
+      expect(attachmentIds).toContain('provider-file');
+      expect(attachmentIds).toContain('none-file');
+    });
+
+    it('should include llmDeliveryPath "none" files in lazy provisioning state', async () => {
+      const noneFile: TFile = {
+        user: 'user1',
+        file_id: 'none-file',
+        filename: 'data.csv',
+        filepath: '/path/data.csv',
+        type: 'text/csv',
+        bytes: 5000,
+        object: 'file' as const,
+        usage: 0,
+        embedded: false,
+        source: FileSources.local,
+        llmDeliveryPath: 'none',
+      };
+
+      const result = await primeResources({
+        req: mockReq,
+        appConfig: mockAppConfig,
+        getFiles: mockGetFiles,
+        filterFiles: mockFilterFiles,
+        tool_resources: {},
+        attachments: Promise.resolve([noneFile]),
+        requestFileSet,
+        agentId: 'agent1',
+        enabledToolResources: new Set([EToolResources.execute_code, EToolResources.file_search]),
+        loadCodeApiKey: jest.fn().mockResolvedValue('code-key'),
+      });
+
+      expect(result.attachments.map((f) => f?.file_id)).toContain('none-file');
+      expect(result.provisionState?.codeEnvFiles.map((f) => f.file_id)).toContain('none-file');
+      expect(result.provisionState?.vectorDBFiles.map((f) => f.file_id)).toContain('none-file');
+    });
+
+    it('should include files with undefined llmDeliveryPath in attachments (legacy files)', async () => {
+      const legacyFile: TFile = {
+        user: 'user1',
+        file_id: 'legacy-file',
+        filename: 'doc.pdf',
+        filepath: '/path/doc.pdf',
+        type: 'application/pdf',
+        bytes: 2000,
+        object: 'file' as const,
+        usage: 0,
+        embedded: false,
+        source: FileSources.local,
+      };
+
+      const result = await primeResources({
+        req: mockReq,
+        appConfig: mockAppConfig,
+        getFiles: mockGetFiles,
+        filterFiles: mockFilterFiles,
+        tool_resources: {},
+        attachments: Promise.resolve([legacyFile]),
+        requestFileSet,
+        agentId: 'agent1',
+      });
+
+      const attachmentIds = result.attachments.map((f) => f?.file_id);
+      expect(attachmentIds).toContain('legacy-file');
     });
   });
 });
